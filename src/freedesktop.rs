@@ -551,16 +551,20 @@ fn move_to_trash(
         }
         let path = files_folder.join(&in_trash_name);
         match move_items_no_replace(src, &path) {
-            Err((path, error)) => {
+            Err(MoveError::SourceLeft(error)) => {
+                // What is in the trash is the only complete copy now. It keeps
+                // its info file, so that it can be found and restored.
+                return Err(error);
+            }
+            Err(error) => {
                 debug!("Failed moving item to the trash (this is usually OK). {:?}", error);
                 // Try to delete the info file
                 if let Err(info_err) = std::fs::remove_file(info_file_path) {
                     warn!("Created the trash info file, then failed to move the item to the trash. So far it's OK, but then failed remove the initial info file. There's either a bug in this program or another faulty program is manupulating the Trash. The error was: {:?}", info_err);
                 }
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    continue;
-                } else {
-                    return Err((path, error));
+                match error {
+                    MoveError::NameTaken => continue,
+                    MoveError::Failed(error) | MoveError::SourceLeft(error) => return Err(error),
                 }
             }
             Ok(_) => {
@@ -573,52 +577,90 @@ fn move_to_trash(
     Ok(())
 }
 
-/// An error may mean that a collision was found.
-fn move_items_no_replace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), FsError> {
+#[derive(Debug)]
+enum MoveError {
+    /// Something already has the destination's name; another one may be free.
+    NameTaken,
+    /// The source is untouched and nothing is left at the destination.
+    Failed(FsError),
+    /// The destination is complete, but the source could only be removed in
+    /// part.
+    SourceLeft(FsError),
+}
+
+fn move_items_no_replace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), MoveError> {
     let src = src.as_ref();
     let dst = dst.as_ref();
+    let failed = |path: &Path, error| MoveError::Failed((path.to_owned(), error));
 
-    try_creating_placeholders(src, dst)?;
+    // Never followed: a link is moved as a link, whatever it points to.
+    let file_type = src.symlink_metadata().map_err(|e| failed(src, e))?.file_type();
+
+    create_placeholder(dst, file_type.is_dir()).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => MoveError::NameTaken,
+        _ => failed(dst, e),
+    })?;
 
     // Try to rename first (fastest option for same filesystem)
     let Err(e) = std::fs::rename(src, dst) else { return Ok(()) };
 
-    let needs_cross_device_copy = e.kind() == ErrorKind::CrossesDevices;
-    if !needs_cross_device_copy {
-        return Err((src.to_owned(), e));
+    if e.kind() != ErrorKind::CrossesDevices {
+        remove_destination(dst, file_type.is_dir());
+        return Err(failed(src, e));
     }
 
     debug!("Cross-device move detected, falling back to copy+delete for {:?}", src);
 
-    // Copy the file/directory
-    if src.is_dir() {
-        copy_dir_all(src, dst)?;
+    let copied = if file_type.is_dir() {
+        copy_dir_all(src, dst)
+    } else if file_type.is_symlink() {
+        // A link cannot be written into the placeholder.
+        std::fs::remove_file(dst).map_err(|e| (dst.to_owned(), e)).and_then(|()| copy_symlink(src, dst))
     } else {
-        std::fs::copy(src, dst).map_err(|e| (src.to_owned(), e))?;
+        std::fs::copy(src, dst).map(|_| ()).map_err(|e| (src.to_owned(), e))
+    };
+    if let Err(error) = copied {
+        remove_destination(dst, file_type.is_dir());
+        return Err(MoveError::Failed(error));
     }
 
     // Remove the source
-    if src.is_dir() {
-        std::fs::remove_dir_all(src).map_err(|e| (src.to_owned(), e))?;
+    if file_type.is_dir() {
+        std::fs::remove_dir_all(src).map_err(|e| MoveError::SourceLeft((src.to_owned(), e)))
     } else {
-        std::fs::remove_file(src).map_err(|e| (src.to_owned(), e))?;
+        std::fs::remove_file(src).map_err(|e| {
+            // Unlike a directory it is still whole, so the copy is one too many.
+            remove_destination(dst, false);
+            failed(src, e)
+        })
     }
-
-    Ok(())
 }
 
-fn try_creating_placeholders(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), FsError> {
-    let src = src.as_ref();
-    let dst = dst.as_ref();
-    let metadata = src.symlink_metadata().map_err(|e| (src.to_owned(), e))?;
-    if metadata.is_dir() {
+/// Reserves `dst`; fails if the name is taken.
+fn create_placeholder(dst: &Path, is_dir: bool) -> std::io::Result<()> {
+    if is_dir {
         // NOTE create_dir fails if the directory already exists
-        std::fs::create_dir(dst).map_err(|e| (dst.to_owned(), e))?;
+        std::fs::create_dir(dst)
     } else {
         // Symlink or file
-        OpenOptions::new().create_new(true).write(true).open(dst).map_err(|e| (dst.to_owned(), e))?;
+        OpenOptions::new().create_new(true).write(true).open(dst).map(|_| ())
     }
-    Ok(())
+}
+
+/// Clears away a placeholder or an incomplete copy that this process made.
+fn remove_destination(dst: &Path, is_dir: bool) {
+    let removed = if is_dir { std::fs::remove_dir_all(dst) } else { std::fs::remove_file(dst) };
+    if let Err(error) = removed {
+        if error.kind() != ErrorKind::NotFound {
+            warn!("Could not remove the incomplete {:?} from the trash: {}", dst, error);
+        }
+    }
+}
+
+/// Copies the link itself, not its target.
+fn copy_symlink(src: &Path, dst: &Path) -> Result<(), FsError> {
+    let target = std::fs::read_link(src).map_err(|e| (src.to_owned(), e))?;
+    std::os::unix::fs::symlink(target, dst).map_err(|e| (dst.to_owned(), e))
 }
 
 /// Helper function to recursively copy a directory
@@ -637,9 +679,7 @@ fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), FsEr
         if file_type.is_dir() {
             copy_dir_all(&src_path, &dst_path)?;
         } else if file_type.is_symlink() {
-            // Handle symlinks by copying the symlink itself, not the target
-            let target = std::fs::read_link(&src_path).map_err(|e| (src_path.clone(), e))?;
-            std::os::unix::fs::symlink(&target, &dst_path).map_err(|e| (dst_path.clone(), e))?;
+            copy_symlink(&src_path, &dst_path)?;
         } else {
             std::fs::copy(&src_path, &dst_path).map_err(|e| (src_path.clone(), e))?;
         }
@@ -962,7 +1002,95 @@ mod tests {
         Error,
     };
 
-    use super::{canonicalize_path_or_parents, decode_uri_path};
+    use super::{canonicalize_path_or_parents, decode_uri_path, move_to_trash};
+
+    /// Two directories on different filesystems, or `None` where `/dev/shm`
+    /// is not one of its own.
+    fn two_filesystems() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
+        use std::os::unix::fs::MetadataExt;
+        let source = tempfile::tempdir_in("/dev/shm").ok()?;
+        let trash = tempfile::tempdir().unwrap();
+        let device = |dir: &tempfile::TempDir| std::fs::metadata(dir.path()).unwrap().dev();
+        (device(&source) != device(&trash)).then_some((source, trash))
+    }
+
+    fn names_in(dir: PathBuf) -> Vec<OsString> {
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name()).collect()
+    }
+
+    /// Runs `move_to_trash` with a deadline: it used to loop forever.
+    fn move_to_trash_in_time(source: &Path, trash: &Path) -> Result<(), super::FsError> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (source, trash) = (source.to_owned(), trash.to_owned());
+        std::thread::spawn(move || sender.send(move_to_trash(&source, &trash, "/")));
+        receiver.recv_timeout(std::time::Duration::from_secs(5)).expect("move_to_trash ends")
+    }
+
+    #[test]
+    fn a_link_to_a_directory_crosses_filesystems_as_a_link() {
+        let Some((source, trash)) = two_filesystems() else { return };
+        let target = source.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("kept"), b"kept").unwrap();
+        let link = source.path().join("link");
+        unix::fs::symlink(&target, &link).unwrap();
+
+        move_to_trash_in_time(&link, trash.path()).unwrap();
+
+        assert_eq!(names_in(trash.path().join("files")), ["link"]);
+        assert_eq!(names_in(trash.path().join("info")), ["link.trashinfo"]);
+        assert_eq!(std::fs::read_link(trash.path().join("files/link")).unwrap(), target);
+        assert!(link.symlink_metadata().is_err());
+        assert!(target.join("kept").exists());
+    }
+
+    /// A directory whose entries cannot be removed: the file stays, so
+    /// nothing may be left in the trash either.
+    #[test]
+    fn a_file_that_cannot_be_removed_leaves_nothing_in_the_trash() {
+        let Some((source, trash)) = two_filesystems() else { return };
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let locked = source.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let file = locked.join("file");
+        std::fs::write(&file, b"content").unwrap();
+        std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o555)).unwrap();
+
+        let result = move_to_trash_in_time(&file, trash.path());
+        std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"content");
+        assert!(names_in(trash.path().join("files")).is_empty());
+        assert!(names_in(trash.path().join("info")).is_empty());
+    }
+
+    /// Part of the directory is gone from its place: what is in the trash is
+    /// the only whole copy and has to stay listed.
+    #[test]
+    fn a_directory_removed_in_part_stays_listed_in_the_trash() {
+        let Some((source, trash)) = two_filesystems() else { return };
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let tree = source.path().join("tree");
+        let locked = tree.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), b"content").unwrap();
+        std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o555)).unwrap();
+
+        let result = move_to_trash_in_time(&tree, trash.path());
+        std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+        // The copy carries the mode; the temporary directory has to go.
+        let copy = trash.path().join("files/tree/locked");
+        let _ = std::fs::set_permissions(&copy, PermissionsExt::from_mode(0o755));
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(copy.join("file")).unwrap(), b"content");
+        assert_eq!(names_in(trash.path().join("info")), ["tree.trashinfo"]);
+    }
 
     #[test]
     #[serial]
