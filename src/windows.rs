@@ -34,6 +34,10 @@ const FACILITY_SHELL: u32 = 0x27;
 /// `COPYENGINE_E_USER_CANCELLED`, e.g. a declined UAC prompt.
 const COPYENGINE_E_USER_CANCELLED: u32 = 0x8027_0000;
 
+/// `COPYENGINE_E_RECYCLE_FORCE_NUKE`: the item cannot be recycled, only
+/// deleted for good.
+const COPYENGINE_E_RECYCLE_FORCE_NUKE: HRESULT = HRESULT(0x8027_0036_u32 as i32);
+
 /// What a copy engine failure (`COPYENGINE_E_*`, `0x8027xxxx`) means, in the
 /// words of `sherrors.h`.
 ///
@@ -67,7 +71,7 @@ fn copy_engine_reason(code: HRESULT) -> Option<&'static str> {
         0x8027_0029..=0x8027_002C => "the destination already exists",
         0x8027_0032 | 0x8027_0033 => "the destination is full",
         0x8027_0035 => "the source cannot be reached",
-        0x8027_0036 => "the Recycle Bin is not available on this drive",
+        0x8027_0036 => "it cannot go to the Recycle Bin, only be deleted permanently",
         0x8027_0037 => "the item is too large for the Recycle Bin",
         0x8027_0038 => "the item is too deep for the Recycle Bin",
         0x8027_003A => "the Recycle Bin could not be found or is unavailable",
@@ -177,6 +181,8 @@ fn item_key(path: &Path) -> String {
 #[implement(IFileOperationProgressSink)]
 struct ResultSink {
     results: RefCell<Vec<(PathBuf, HRESULT)>>,
+    /// Refuse a delete that would not go to the Recycle Bin.
+    only_recycle: bool,
 }
 
 impl ResultSink {
@@ -254,7 +260,17 @@ impl IFileOperationProgressSink_Impl for ResultSink_Impl {
         self.record(item, result);
         Ok(())
     }
-    fn PreDeleteItem(&self, _flags: u32, _item: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+    /// The last word before an item is gone: without
+    /// `TSF_DELETE_RECYCLE_IF_POSSIBLE` the shell is about to delete it for
+    /// good, whatever `FOF_ALLOWUNDO` asked for, and to report success.
+    /// Measured on Windows 11 with a network path: flags `0x202` there, `0x282`
+    /// on a local disk. An item too large for the Recycle Bin has the flag, and
+    /// the shell asks about it itself (`FOF_WANTNUKEWARNING`).
+    fn PreDeleteItem(&self, flags: u32, item: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+        if self.only_recycle && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            self.record(item, COPYENGINE_E_RECYCLE_FORCE_NUKE);
+            return Err(COPYENGINE_E_RECYCLE_FORCE_NUKE.into());
+        }
         Ok(())
     }
     fn PostDeleteItem(
@@ -365,8 +381,8 @@ fn last_result_per_item(results: Vec<(PathBuf, HRESULT)>) -> Vec<(PathBuf, HRESU
 }
 
 /// Runs `operation`'s queued work with a [`ResultSink`] attached.
-unsafe fn perform_with_sink(operation: &IFileOperation) -> Result<Performed, Error> {
-    let sink = ComObject::new(ResultSink { results: RefCell::new(Vec::new()) });
+unsafe fn perform_with_sink(operation: &IFileOperation, only_recycle: bool) -> Result<Performed, Error> {
+    let sink = ComObject::new(ResultSink { results: RefCell::new(Vec::new()), only_recycle });
     let sink_interface: IFileOperationProgressSink = sink.to_interface();
     let cookie = operation.Advise(&sink_interface)?;
     let performed = operation.PerformOperations();
@@ -458,7 +474,8 @@ unsafe fn perform_items<T>(
         for item in items {
             queue(&operation, item)?;
         }
-        perform_with_sink(&operation)
+        // Asked to recycle, so nothing else will do.
+        perform_with_sink(&operation, flags.0 & FOF_ALLOWUNDO.0 != 0)
     };
 
     let item_keys: Vec<String> = items.iter().map(&key).collect();
@@ -934,6 +951,24 @@ mod tests {
             plan_elevated_retry(&items, &results),
             Some(RetryPlan { retry: vec![1], standing: vec![result(r"C:\in-use.txt", SHARING_VIOLATION_SRC)] })
         );
+    }
+
+    #[test]
+    fn a_delete_past_the_recycle_bin_is_refused() {
+        use crate::platform::*;
+
+        ensure_com_initialized();
+        let folder = to_wide_path(std::env::temp_dir());
+        let check = |only_recycle: bool, flags: u32| unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(folder.as_ptr()), None).unwrap();
+            let sink = ComObject::new(ResultSink { results: RefCell::new(Vec::new()), only_recycle });
+            let allowed = sink.to_interface::<IFileOperationProgressSink>().PreDeleteItem(flags, &item).is_ok();
+            (allowed, sink.results.take().iter().map(|(_, code)| *code).collect::<Vec<_>>())
+        };
+        // The two flag values the shell sent, see `PreDeleteItem`.
+        assert_eq!(check(true, 0x282), (true, vec![]));
+        assert_eq!(check(true, 0x202), (false, vec![COPYENGINE_E_RECYCLE_FORCE_NUKE]));
+        assert_eq!(check(false, 0x202), (true, vec![]));
     }
 
     #[test]
